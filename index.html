@@ -1,0 +1,412 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D 手势抓娃娃 (最终稳定版)</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #111; font-family: 'Arial', sans-serif; user-select: none; }
+        
+        /* 启动遮罩层 */
+        #overlay {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.85); z-index: 999;
+            display: flex; flex-direction: column; justify-content: center; align-items: center;
+            color: white; text-align: center; backdrop-filter: blur(5px);
+        }
+        button {
+            padding: 15px 40px; font-size: 24px; background: #ff0055; color: white;
+            border: none; border-radius: 50px; cursor: pointer; margin-top: 20px;
+            box-shadow: 0 0 20px #ff0055; transition: 0.2s; font-weight: bold;
+        }
+        button:hover { transform: scale(1.05); background: #ff2277; }
+        
+        /* 游戏 UI */
+        #video-preview {
+            position: absolute; top: 20px; right: 20px;
+            width: 160px; height: 120px;
+            border: 2px solid #555; border-radius: 8px;
+            background: #000; transform: scaleX(-1); z-index: 10;
+        }
+        #hud {
+            position: absolute; bottom: 30px; left: 50%; transform: translateX(-50%);
+            text-align: center; color: white; pointer-events: none;
+            text-shadow: 0 2px 4px rgba(0,0,0,0.8); width: 100%;
+        }
+        .status-tag {
+            background: rgba(255, 255, 255, 0.1); padding: 5px 15px; border-radius: 15px;
+            font-size: 14px; margin-bottom: 10px; display: inline-block;
+            border: 1px solid rgba(255,255,255,0.2);
+        }
+        #score { font-size: 40px; font-weight: bold; color: #00d2ff; }
+    </style>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://esm.sh/three@0.160.0",
+                "three/addons/": "https://esm.sh/three@0.160.0/examples/jsm/",
+                "cannon-es": "https://esm.sh/cannon-es@0.20.0"
+            }
+        }
+    </script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+    <div id="overlay">
+        <h1 style="margin:0; font-size: 40px;">🔮 3D 抓娃娃</h1>
+        <p id="status-text" style="color:#aaa; max-width: 400px; margin-top:10px;">
+            请确保允许摄像头权限。<br>如果摄像头失败，将自动切换为鼠标模式。
+        </p>
+        <button id="start-btn" onclick="startGame()">👆 点击开始</button>
+    </div>
+
+    <video id="video-preview" playsinline></video>
+
+    <div id="hud">
+        <div class="status-tag" id="mode-display">等待启动...</div>
+        <div style="font-size: 18px; margin-bottom: 5px;">得分</div>
+        <div id="score">0</div>
+        <div style="margin-top: 15px; font-size: 14px; opacity: 0.8;" id="instruction">
+            ✋ 张手移动 · ✊ 握拳抓取
+        </div>
+    </div>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import * as CANNON from 'cannon-es';
+
+        // ================= 全局变量 =================
+        let scene, camera, renderer, world;
+        let clawBody, clawMesh, constraint;
+        const prizes = [], prizeMeshes = [];
+        let score = 0;
+        
+        // 游戏状态
+        const STATE = { IDLE: 0, DROP: 1, GRAB: 2, RISE: 3, RETURN: 4, RELEASE: 5 };
+        let gameState = STATE.IDLE;
+        
+        // 控制输入
+        let targetPos = { x: 0, y: 0 };
+        let isClosing = false; // 是否正在执行抓取指令
+        let controlMode = 'AI'; // 'AI' or 'MOUSE'
+
+        // ================= 1. 启动逻辑 (核心修复) =================
+        window.startGame = async function() {
+            const btn = document.getElementById('start-btn');
+            const status = document.getElementById('status-text');
+            const overlay = document.getElementById('overlay');
+            
+            btn.disabled = true;
+            btn.innerText = "正在初始化...";
+
+            try {
+                // 1. 初始化 3D 场景 (这一步不会失败)
+                init3D();
+                initPhysics();
+                createObjects();
+                animate();
+
+                // 2. 尝试启动摄像头
+                status.innerText = "正在请求摄像头权限...";
+                await initCamera(); // 尝试加载 AI
+                
+                // 成功
+                overlay.style.display = 'none';
+                document.getElementById('mode-display').innerText = "🟢 摄像头控制模式";
+                document.getElementById('mode-display').style.color = "#0f0";
+
+            } catch (error) {
+                console.warn("摄像头启动失败，切换到鼠标模式:", error);
+                
+                // 失败：自动降级为鼠标模式
+                controlMode = 'MOUSE';
+                initMouseControl();
+                
+                overlay.style.display = 'none';
+                const modeTag = document.getElementById('mode-display');
+                modeTag.innerText = "⚠️ 摄像头不可用 - 已切换为鼠标模式";
+                modeTag.style.color = "#ffaa00";
+                document.getElementById('instruction').innerHTML = "🖱️ 鼠标移动控制 · 点击左键抓取";
+                document.getElementById('video-preview').style.display = 'none';
+            }
+        };
+
+        // ================= 2. 摄像头与 AI (带容错) =================
+        async function initCamera() {
+            const videoElement = document.getElementById('video-preview');
+            
+            // 手动请求媒体流 (关键修复：先测试硬件)
+            const stream = await navigator.mediaDevices.getUserMedia({
+                video: { width: 640, height: 480 } // 使用低分辨率以提高兼容性
+            });
+            videoElement.srcObject = stream;
+            await new Promise(r => videoElement.onloadedmetadata = r);
+            videoElement.play();
+
+            // 加载 MediaPipe
+            const hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+            hands.setOptions({
+                maxNumHands: 1,
+                modelComplexity: 0, // 0 = 最快速度 (降低 CPU 占用)
+                minDetectionConfidence: 0.5,
+                minTrackingConfidence: 0.5
+            });
+
+            hands.onResults(results => {
+                if (results.multiHandLandmarks.length > 0) {
+                    const landmarks = results.multiHandLandmarks[0];
+                    
+                    // 1. 移动控制 (手掌中心)
+                    const palmX = 1.0 - landmarks[9].x; // 镜像
+                    const palmY = landmarks[9].y;
+                    
+                    // 映射到场景坐标 (-6 ~ 6)
+                    if(gameState === STATE.IDLE) {
+                        targetPos.x = (palmX - 0.5) * 14;
+                        targetPos.y = (palmY - 0.5) * 14;
+                    }
+
+                    // 2. 抓取控制 (指尖距离)
+                    const wrist = landmarks[0];
+                    const middleTip = landmarks[12];
+                    const dist = Math.sqrt(Math.pow(middleTip.x - wrist.x, 2) + Math.pow(middleTip.y - wrist.y, 2));
+
+                    // 阈值判定
+                    if (dist < 0.25) { // 握拳
+                        if(gameState === STATE.IDLE) gameState = STATE.DROP;
+                    }
+                }
+            });
+
+            // 启动 AI 循环
+            const cameraUtils = new Camera(videoElement, {
+                onFrame: async () => { await hands.send({image: videoElement}); },
+                width: 640, height: 480
+            });
+            cameraUtils.start();
+        }
+
+        // ================= 3. 鼠标降级控制 =================
+        function initMouseControl() {
+            window.addEventListener('mousemove', (e) => {
+                if(gameState === STATE.IDLE) {
+                    targetPos.x = (e.clientX / window.innerWidth - 0.5) * 14;
+                    targetPos.y = (e.clientY / window.innerHeight - 0.5) * 14;
+                }
+            });
+            window.addEventListener('mousedown', () => {
+                if(gameState === STATE.IDLE) gameState = STATE.DROP;
+            });
+        }
+
+        // ================= 4. 3D 引擎与物理 =================
+        function init3D() {
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x1a1a1a);
+            
+            // 雾效，增加空间感
+            scene.fog = new THREE.Fog(0x1a1a1a, 20, 50);
+
+            camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 100);
+            camera.position.set(0, 16, 18);
+            camera.lookAt(0, 0, 0);
+
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.shadowMap.enabled = true;
+            document.body.appendChild(renderer.domElement);
+            
+            // 灯光
+            const hemiLight = new THREE.HemisphereLight(0xffffff, 0x444444, 0.6);
+            scene.add(hemiLight);
+            
+            const spotLight = new THREE.SpotLight(0xff0055, 80);
+            spotLight.position.set(0, 20, 0);
+            spotLight.angle = 0.5;
+            spotLight.penumbra = 0.5;
+            spotLight.castShadow = true;
+            scene.add(spotLight);
+            
+            // 地板
+            const floor = new THREE.Mesh(new THREE.PlaneGeometry(50, 50), new THREE.MeshStandardMaterial({color: 0x222222, roughness: 0.8}));
+            floor.rotation.x = -Math.PI / 2;
+            floor.receiveShadow = true;
+            scene.add(floor);
+
+            window.addEventListener('resize', () => {
+                camera.aspect = window.innerWidth / window.innerHeight;
+                camera.updateProjectionMatrix();
+                renderer.setSize(window.innerWidth, window.innerHeight);
+            });
+        }
+
+        function initPhysics() {
+            world = new CANNON.World();
+            world.gravity.set(0, -20, 0);
+            
+            // 地面物理
+            const groundBody = new CANNON.Body({ mass: 0, shape: new CANNON.Plane() });
+            groundBody.quaternion.setFromEuler(-Math.PI / 2, 0, 0);
+            world.addBody(groundBody);
+            
+            // 四周墙壁 (透明)
+            const createWall = (x, z, w, d) => {
+                const body = new CANNON.Body({ mass: 0, shape: new CANNON.Box(new CANNON.Vec3(w, 5, d)) });
+                body.position.set(x, 2.5, z);
+                world.addBody(body);
+            };
+            createWall(0, -8, 8, 0.5); // Back
+            createWall(0, 8, 8, 0.5);  // Front
+            createWall(-8, 0, 0.5, 8); // Left
+            createWall(8, 0, 0.5, 8);  // Right
+        }
+
+        function createObjects() {
+            // 爪子
+            clawBody = new CANNON.Body({ mass: 0, type: CANNON.Body.KINEMATIC });
+            clawBody.addShape(new CANNON.Cylinder(1, 1, 0.5, 8));
+            clawBody.position.set(0, 10, 0);
+            world.addBody(clawBody);
+
+            // 爪子模型
+            const group = new THREE.Group();
+            const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.2, 20), new THREE.MeshStandardMaterial({color: 0x888888}));
+            rod.position.y = 10;
+            const base = new THREE.Mesh(new THREE.CylinderGeometry(1.2, 1.2, 0.5), new THREE.MeshPhongMaterial({color: 0xff0055}));
+            group.add(rod, base);
+            
+            // 爪指
+            for(let i=0; i<3; i++) {
+                const finger = new THREE.Mesh(new THREE.BoxGeometry(0.4, 2, 0.4), new THREE.MeshStandardMaterial({color: 0xcccccc}));
+                const angle = (i / 3) * Math.PI * 2;
+                finger.position.set(Math.sin(angle), -1, Math.cos(angle));
+                finger.rotation.set(0, angle, Math.PI/8); // 向外张开
+                group.add(finger);
+            }
+            clawMesh = group;
+            scene.add(clawMesh);
+
+            // 娃娃
+            const geometries = [
+                new THREE.BoxGeometry(1.5, 1.5, 1.5),
+                new THREE.IcosahedronGeometry(1)
+            ];
+            const colors = [0x00ffff, 0xff00ff, 0xffff00, 0x00ff00];
+
+            for(let i=0; i<20; i++) {
+                const geo = geometries[Math.floor(Math.random()*geometries.length)];
+                const mat = new THREE.MeshStandardMaterial({ color: colors[Math.floor(Math.random()*colors.length)] });
+                const mesh = new THREE.Mesh(geo, mat);
+                mesh.castShadow = true;
+                scene.add(mesh);
+                prizeMeshes.push(mesh);
+
+                const shape = (geo.type === 'BoxGeometry') ? new CANNON.Box(new CANNON.Vec3(0.75,0.75,0.75)) : new CANNON.Sphere(1);
+                const body = new CANNON.Body({ mass: 1, shape: shape });
+                body.position.set((Math.random()-0.5)*10, 5+i*2, (Math.random()-0.5)*10);
+                world.addBody(body);
+                prizes.push(body);
+            }
+            
+            // 出货口 (左下角视觉提示)
+            const chute = new THREE.Mesh(new THREE.PlaneGeometry(4, 4), new THREE.MeshBasicMaterial({color: 0x000000, transparent: true, opacity: 0.5}));
+            chute.rotation.x = -Math.PI/2;
+            chute.position.set(-6, 0.01, 6);
+            scene.add(chute);
+        }
+
+        // ================= 5. 主循环 =================
+        function animate() {
+            requestAnimationFrame(animate);
+            world.step(1/60);
+
+            // 同步物理
+            clawMesh.position.copy(clawBody.position);
+            for(let i=0; i<prizes.length; i++) {
+                prizeMeshes[i].position.copy(prizes[i].position);
+                prizeMeshes[i].quaternion.copy(prizes[i].quaternion);
+                
+                // 掉落重置逻辑
+                if(prizes[i].position.y < -5) {
+                    prizes[i].position.set(0, 15, 0);
+                    prizes[i].velocity.set(0,0,0);
+                    // 只有在出货口掉落才得分
+                    if(prizes[i].position.x < -4 && prizes[i].position.z > 4) {
+                        score++;
+                        document.getElementById('score').innerText = score;
+                    }
+                }
+            }
+
+            // 游戏状态机
+            updateLogic();
+
+            renderer.render(scene, camera);
+        }
+
+        function updateLogic() {
+            const pos = clawBody.position;
+            const SPEED = 0.15;
+
+            switch(gameState) {
+                case STATE.IDLE:
+                    // 平滑跟随
+                    pos.x += (targetPos.x - pos.x) * 0.1;
+                    pos.z += (targetPos.y - pos.z) * 0.1;
+                    // 边界限制
+                    pos.x = Math.max(-6, Math.min(6, pos.x));
+                    pos.z = Math.max(-6, Math.min(6, pos.z));
+                    pos.y = 10;
+                    break;
+                
+                case STATE.DROP:
+                    pos.y -= SPEED;
+                    if(pos.y <= 2) gameState = STATE.GRAB;
+                    break;
+                
+                case STATE.GRAB:
+                    // 寻找最近的物体吸附
+                    let nearest = null;
+                    let minDist = 2.5;
+                    for(let body of prizes) {
+                        const d = body.position.distanceTo(pos);
+                        if(d < minDist) { minDist = d; nearest = body; }
+                    }
+                    if(nearest) {
+                        constraint = new CANNON.PointToPointConstraint(clawBody, new CANNON.Vec3(0,-1.5,0), nearest, new CANNON.Vec3(0,0,0));
+                        world.addConstraint(constraint);
+                    }
+                    gameState = STATE.RISE;
+                    break;
+                
+                case STATE.RISE:
+                    pos.y += SPEED;
+                    if(pos.y >= 10) gameState = STATE.RETURN;
+                    break;
+                
+                case STATE.RETURN:
+                    // 移向出货口 (-6, 6)
+                    const dx = -6 - pos.x;
+                    const dz = 6 - pos.z;
+                    pos.x += dx * 0.05;
+                    pos.z += dz * 0.05;
+                    if(Math.abs(dx) < 0.5 && Math.abs(dz) < 0.5) gameState = STATE.RELEASE;
+                    break;
+                
+                case STATE.RELEASE:
+                    if(constraint) {
+                        world.removeConstraint(constraint);
+                        constraint = null;
+                    }
+                    setTimeout(() => { gameState = STATE.IDLE; }, 1000);
+                    gameState = -1; // 等待
+                    break;
+            }
+        }
+    </script>
+</body>
+</html>
